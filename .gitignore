@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+
+.env
+.env.*
+rain_state.json*

@@ -3,7 +3,8 @@ import urllib.error
 import urllib.request
 import smtplib
 import os
-import sys
+import ssl
+from html import escape
 import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -12,10 +13,11 @@ from datetime import datetime, timezone, timedelta
 FORECAST_URL = "https://api.data.gov.sg/v1/environment/2-hour-weather-forecast"
 RAINFALL_URL = "https://api.data.gov.sg/v1/environment/rainfall"
 
-FORECAST_AREAS = {"Bukit Timah": "Orchid Apt 42B", "City": "Marina Square"}
+# Public NEA areas and station IDs. Personal addresses do not belong here.
+FORECAST_AREAS = {"Bukit Timah": "Bukit Timah", "City": "City"}
 RAINFALL_STATIONS = {
-    "S905": {"name": "S905 (Sixth Ave)", "location": "Orchid Apt 42B"},
-    "S108": {"name": "Marina Gardens Drive", "location": "Marina Square"},
+    "S905": {"name": "S905", "location": "Bukit Timah"},
+    "S108": {"name": "S108", "location": "City"},
 }
 RAIN_KEYWORDS = ["rain", "showers", "thundery", "thunder", "drizzle", "storm"]
 COOLDOWN_MINUTES = 30
@@ -23,7 +25,6 @@ API_RETRIES = 3
 API_RETRY_DELAY_SECONDS = 2
 SMTP_TIMEOUT_SECONDS = 20
 STATE_FILE = "rain_state.json"
-TO_EMAIL = "2702566686@qq.com"
 SGT = timezone(timedelta(hours=8))
 
 
@@ -98,8 +99,9 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
+    with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
         json.dump(state, f)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 
 def is_in_cooldown(state):
@@ -115,8 +117,8 @@ def build_html(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
     for a in rainfall_alerts:
         rainfall_rows += f"""
         <tr>
-            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;font-weight:600;">{a['location']}</td>
-            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;">{a['station_name']}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;font-weight:600;">{escape(a['location'])}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;">{escape(a['station_name'])}</td>
             <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;color:#d32f2f;font-weight:700;">{a['rainfall_mm']} mm</td>
         </tr>"""
 
@@ -124,16 +126,16 @@ def build_html(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
     for a in forecast_alerts:
         forecast_rows += f"""
         <tr>
-            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;font-weight:600;">{a['location']}</td>
-            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;">{a['area']}</td>
-            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;color:#d32f2f;font-weight:700;">{a['forecast']}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;font-weight:600;">{escape(a['location'])}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;">{escape(a['area'])}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #e0e0e0;color:#d32f2f;font-weight:700;">{escape(a['forecast'])}</td>
         </tr>"""
 
     sections = ""
     if rainfall_alerts:
         sections += f"""
         <h2 style="margin:16px 0 8px;font-size:16px;color:#c62828;">&#9748; &#23454;&#26102;&#38477;&#38632;&#26816;&#27979;</h2>
-        <p style="margin:0 0 8px;font-size:13px;color:#888;">&#26102;&#38388;&#65306;{rainfall_ts}</p>
+        <p style="margin:0 0 8px;font-size:13px;color:#888;">&#26102;&#38388;&#65306;{escape(str(rainfall_ts))}</p>
         <table style="width:100%;border-collapse:collapse;">
             <thead><tr style="background:#fff3e0;">
                 <th style="padding:8px 14px;text-align:left;font-size:12px;color:#666;">&#22320;&#28857;</th>
@@ -147,7 +149,7 @@ def build_html(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
         period_str = f"{valid_period['start']} ~ {valid_period['end']}"
         sections += f"""
         <h2 style="margin:16px 0 8px;font-size:16px;color:#1565c0;">&#127783;&#65039; 2&#23567;&#26102;&#22825;&#27668;&#39044;&#25253;</h2>
-        <p style="margin:0 0 8px;font-size:13px;color:#888;">&#39044;&#25253;&#26102;&#27573;&#65306;{period_str}</p>
+        <p style="margin:0 0 8px;font-size:13px;color:#888;">&#39044;&#25253;&#26102;&#27573;&#65306;{escape(period_str)}</p>
         <table style="width:100%;border-collapse:collapse;">
             <thead><tr style="background:#e3f2fd;">
                 <th style="padding:8px 14px;text-align:left;font-size:12px;color:#666;">&#22320;&#28857;</th>
@@ -180,6 +182,9 @@ def send_email(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
     smtp_port = int(os.environ["SMTP_PORT"])
     smtp_user = os.environ["SMTP_USER"]
     smtp_pass = os.environ["SMTP_PASS"]
+    recipient = os.getenv("TO_EMAIL", "").strip() or smtp_user
+    if not all("@" in addr and not any(c in addr for c in "\r\n,; ") for addr in (smtp_user, recipient)):
+        raise ValueError("Configure SMTP_USER and TO_EMAIL as single email addresses")
 
     html = build_html(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period)
 
@@ -187,7 +192,7 @@ def send_email(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
     now_str = datetime.now(SGT).strftime("%H:%M")
     msg["Subject"] = f"\U0001f327️ 新加坡下雨警报 - {now_str}"
     msg["From"] = smtp_user
-    msg["To"] = TO_EMAIL
+    msg["To"] = recipient
 
     plain_parts = []
     if rainfall_alerts:
@@ -203,15 +208,18 @@ def send_email(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
     msg.attach(MIMEText(plain, "plain", "utf-8"))
     msg.attach(MIMEText(html, "html", "utf-8"))
 
-    if smtp_port == 465:
-        with smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=SMTP_TIMEOUT_SECONDS) as server:
+    transport = smtplib.SMTP_SSL if smtp_port == 465 else smtplib.SMTP
+    context = ssl.create_default_context()
+    options = {"context": context} if smtp_port == 465 else {}
+    try:
+        with transport(smtp_server, smtp_port, timeout=SMTP_TIMEOUT_SECONDS, **options) as server:
+            if smtp_port != 465:
+                server.starttls(context=context)
             server.login(smtp_user, smtp_pass)
-            server.sendmail(smtp_user, TO_EMAIL, msg.as_string())
-    else:
-        with smtplib.SMTP(smtp_server, smtp_port, timeout=SMTP_TIMEOUT_SECONDS) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_pass)
-            server.sendmail(smtp_user, TO_EMAIL, msg.as_string())
+            server.sendmail(smtp_user, [recipient], msg.as_string())
+    except OSError as exc:
+        # SMTP exceptions may contain addresses or a copy of the message.
+        raise RuntimeError(f"Mail delivery failed ({type(exc).__name__})") from None
 
 
 def main():
@@ -270,7 +278,7 @@ def main():
     send_email(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period)
     state["last_email_ts"] = time.time()
     save_state(state)
-    print(f"Email sent to {TO_EMAIL}")
+    print("Alert sent.")
 
 
 if __name__ == "__main__":
