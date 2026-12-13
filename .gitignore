@@ -4,3 +4,4 @@ __pycache__/
 .env
 .env.*
 rain_state.json*
+locations.local.json

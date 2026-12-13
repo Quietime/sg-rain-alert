@@ -35,6 +35,7 @@ jobs:
 
       - name: Check weather and send alert if rain
         env:
+          RAIN_LOCATIONS: ${{ secrets.RAIN_LOCATIONS }}
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           TO_EMAIL: ${{ secrets.TO_EMAIL }}

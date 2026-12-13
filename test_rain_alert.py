@@ -11,10 +11,14 @@ from unittest.mock import patch
 
 import rain_alert as app
 
+AREAS = ["Demo North", "Demo South"]
+STATIONS = {"S001": "Demo North", "S002": "Demo South"}
+
 
 class RainAlertTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
+            "RAIN_LOCATIONS": json.dumps({"areas": AREAS, "stations": STATIONS}),
             "SMTP_SERVER": "smtp.example.org", "SMTP_USER": "sender@example.org",
             "SMTP_PASS": "test", "SMTP_PORT": "465", "TO_EMAIL": "",
         }, clear=True))
@@ -48,7 +52,7 @@ class RainAlertTest(unittest.TestCase):
         self.assertNotIn("@", str(err.exception))
 
     def test_partial_failure_alert_and_cooldown(self):
-        readings = [{"station_id": key, "value": 1} for key in app.RAINFALL_STATIONS]
+        readings = [{"station_id": key, "value": 1} for key in STATIONS]
         wet = {"items": [{"timestamp": datetime.now(app.SGT).isoformat(), "readings": readings}]}
         self.fetch.side_effect = [wet, TimeoutError(), TimeoutError()] * 2
         app.main()
@@ -82,33 +86,33 @@ class RainAlertTest(unittest.TestCase):
         now = datetime.now(app.SGT)
         return {"valid_period": {"start": (now + timedelta(minutes=start)).isoformat(),
                                  "end": (now + timedelta(minutes=end)).isoformat()},
-                "forecasts": [{"area": area, "forecast": weather} for area in app.FORECAST_AREAS]}
+                "forecasts": [{"area": area, "forecast": weather} for area in AREAS]}
 
     def test_incomplete_stations_use_v2_preserving_more_recent_observations(self):
         self.fetch.side_effect = [
-            self.readings({"S905": 2, "another": 10}, minutes=2),
-            self.readings({"S905": 0, "S108": 1}, minutes=5, v2=True),
+            self.readings({"S001": 2, "another": 10}, minutes=2),
+            self.readings({"S001": 0, "S002": 1}, minutes=5, v2=True),
         ]
-        alerts, rows, timestamp = app.check_realtime_rainfall()
+        alerts, rows, timestamp = app.check_realtime_rainfall(STATIONS)
         self.assertEqual([r["rainfall_mm"] for r in alerts], [2, 1])
         self.assertEqual(len(rows), 2)
-        self.assertIn("S905", timestamp)
-        self.assertIn("S108", timestamp)
+        self.assertIn("S001", timestamp)
+        self.assertIn("S002", timestamp)
         self.assertEqual(self.fetch.call_count, 2)
 
     def test_unavailable_fallback_does_not_hide_a_valid_wet_station(self):
-        self.fetch.side_effect = [self.readings({"S108": 1}), TimeoutError()]
-        alerts, rows, _ = app.check_realtime_rainfall()
+        self.fetch.side_effect = [self.readings({"S002": 1}), TimeoutError()]
+        alerts, rows, _ = app.check_realtime_rainfall(STATIONS)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(alerts[0]["station_id"], "S108")
-        self.assertIn("S905", self.logs.getvalue())
+        self.assertEqual(alerts[0]["station_id"], "S002")
+        self.assertIn("Missing rainfall stations::1 unavailable", self.logs.getvalue())
 
     def test_fresh_snapshot_wins_over_stale_or_future_items_without_extra_request(self):
         items = []
         for age, value in [(55, 50), (-15, 40), (8, 2), (3, 0)]:
-            items += self.readings(dict.fromkeys(app.RAINFALL_STATIONS, value), age)["items"]
+            items += self.readings(dict.fromkeys(STATIONS, value), age)["items"]
         self.fetch.return_value = {"items": items}
-        alerts, rows, _ = app.check_realtime_rainfall()
+        alerts, rows, _ = app.check_realtime_rainfall(STATIONS)
         self.assertEqual(alerts, [])
         self.assertEqual(len(rows), 2)
         self.fetch.assert_called_once()
@@ -116,27 +120,27 @@ class RainAlertTest(unittest.TestCase):
     def test_invalid_readings_cannot_create_an_alert_or_claim_dry_weather(self):
         for value in (True, "thunder", -1, float("nan"), float("inf"), None):
             with self.subTest(value=value):
-                self.fetch.return_value = self.readings(dict.fromkeys(app.RAINFALL_STATIONS, value))
+                self.fetch.return_value = self.readings(dict.fromkeys(STATIONS, value))
                 with self.assertRaises(ValueError):
-                    app.check_realtime_rainfall()
+                    app.check_realtime_rainfall(STATIONS)
 
     def test_expired_and_future_forecasts_are_never_sent(self):
         self.fetch.return_value = {"items": [self.forecast(-130, -10), self.forecast(10, 130)]}
         with self.assertRaises(ValueError):
-            app.check_forecast()
+            app.check_forecast(AREAS)
 
     def test_invalid_primary_forecast_can_recover_via_v2(self):
         self.fetch.side_effect = [
             {"items": [self.forecast(-140, -20)]},
             {"code": 0, "data": {"items": [self.forecast(-60, 60, "Cloudy")]}},
         ]
-        alerts, rows, _ = app.check_forecast()
+        alerts, rows, _ = app.check_forecast(AREAS)
         self.assertFalse(alerts)
         self.assertEqual(len(rows), 2)
         self.assertEqual(self.fetch.call_count, 2)
 
     def test_stale_rain_and_expired_forecast_fail_without_smtp(self):
-        old = self.readings(dict.fromkeys(app.RAINFALL_STATIONS, 1), minutes=50)
+        old = self.readings(dict.fromkeys(STATIONS, 1), minutes=50)
         expired = {"items": [self.forecast(-130, -10)]}
         self.fetch.side_effect = [old, old, expired, expired]
         with self.assertRaisesRegex(RuntimeError, "Both weather sources"):
@@ -154,7 +158,7 @@ class RainAlertTest(unittest.TestCase):
             self.assertFalse(app.is_in_cooldown({"last_email_ts": 8200}))
 
     def test_failed_delivery_does_not_consume_the_cooldown(self):
-        self.fetch.side_effect = [self.readings(dict.fromkeys(app.RAINFALL_STATIONS, 0.3)),
+        self.fetch.side_effect = [self.readings(dict.fromkeys(STATIONS, 0.3)),
                                   {"items": [self.forecast(-15, 105)]}]
         client = self.secure.return_value.__enter__.return_value
         client.sendmail.side_effect = smtplib.SMTPServerDisconnected("connection lost")
@@ -163,29 +167,81 @@ class RainAlertTest(unittest.TestCase):
         self.assertFalse(Path(app.STATE_FILE).exists())
 
     def test_full_fresh_payload_needs_no_fallback(self):
-        wet = self.readings({"S108": 0, "S905": 0.5})
+        wet = self.readings({"S002": 0, "S001": 0.5})
         self.fetch.side_effect = [wet, {"items": [self.forecast(-10, 110, "Cloudy")]}]
         with patch.object(app, "send_email") as deliver:
             app.main()
             self.assertEqual(self.fetch.call_count, 2)
-            self.assertEqual([r["station_id"] for r in deliver.call_args.args[0]], ["S905"])
+            self.assertEqual([r["station_id"] for r in deliver.call_args.args[0]], ["S001"])
             self.assertEqual(deliver.call_args.args[1], [])
 
     def test_invalid_v2_status_cannot_expose_stale_results(self):
-        payload = self.readings({"S108": 1, "S905": 0}, v2=True)
+        payload = self.readings({"S002": 1, "S001": 0}, v2=True)
         payload["code"] = 400
         self.fetch.side_effect = [TimeoutError(), payload]
         with self.assertRaises(ValueError):
-            app.check_realtime_rainfall()
+            app.check_realtime_rainfall(STATIONS)
 
     def test_partial_forecast_combines_only_matching_periods(self):
         forecast = self.forecast(-50, 70)
         a, b = forecast["forecasts"]
         self.fetch.side_effect = [{"items": [{**forecast, "forecasts": [a]}]},
                                   {"code": 0, "data": {"items": [{**forecast, "forecasts": [b]}]}}]
-        self.assertEqual(len(app.check_forecast()[0]), 2)
+        self.assertEqual(len(app.check_forecast(AREAS)[0]), 2)
         self.fetch.side_effect = [{"items": [{**forecast, "forecasts": [a]}]},
                                   {"items": [{**self.forecast(-10, 110), "forecasts": [b]}]}]
-        alerts, rows, period = app.check_forecast()
+        alerts, rows, period = app.check_forecast(AREAS)
         self.assertEqual([row["area"] for row in alerts], [b["area"]])
         self.assertNotEqual(period["start"], forecast["valid_period"]["start"])
+
+    def test_unconfigured_runner_never_contacts_network_or_guesses_locations(self):
+        os.environ.pop("RAIN_LOCATIONS", None)
+        os.environ["GITHUB_ACTIONS"] = "true"
+        app.main()
+        self.fetch.assert_not_called()
+        self.secure.assert_not_called()
+        self.assertIn("RAIN_LOCATIONS", self.logs.getvalue())
+
+    def test_invalid_preference_is_rejected_without_echoing_the_value(self):
+        for value in ["not valid", "[]", '{"areas": [], "stations": {}}',
+                      '{"areas":["Private place"], "stations":{"wrong":"bad"}}']:
+            with self.subTest(value=value):
+                os.environ["RAIN_LOCATIONS"] = value
+                with self.assertRaises(ValueError) as caught:
+                    app.main()
+                self.assertNotIn("Private place", str(caught.exception))
+        self.fetch.assert_not_called()
+
+    def test_dry_run_hides_location_and_does_not_change_cooldown(self):
+        self.fetch.side_effect = [self.readings({"S001": 2, "S002": 1}),
+                                  {"items": [self.forecast(-25, 95)]}]
+        app.main(dry_run=True)
+        self.secure.assert_not_called()
+        self.starttls.assert_not_called()
+        self.assertFalse(Path(app.STATE_FILE).exists())
+        for label in ["S001", "S002", "Demo North", "Demo South"]:
+            self.assertNotIn(label, self.logs.getvalue())
+
+    def test_github_runner_ignores_untracked_local_preferences(self):
+        import locations
+        os.environ.pop("RAIN_LOCATIONS", None)
+        config = Path(app.STATE_FILE).with_name("preferences.json")
+        config.write_text(json.dumps({"areas": AREAS, "stations": STATIONS}))
+        with patch.object(locations, "LOCAL_FILE", config):
+            self.assertEqual(locations.load_locations().stations, STATIONS)
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+                self.assertIsNone(locations.load_locations())
+
+    def test_environment_takes_precedence_and_duplicates_do_not_duplicate_alerts(self):
+        import locations
+        os.environ["RAIN_LOCATIONS"] = json.dumps({"areas": AREAS + [AREAS[0]], "stations": STATIONS})
+        with patch.object(locations, "LOCAL_FILE", Path(app.STATE_FILE)):
+            self.assertEqual(locations.load_locations().areas, tuple(AREAS))
+
+    def test_partial_source_failure_does_not_log_private_names(self):
+        self.fetch.side_effect = [self.readings({"S002": 1}), TimeoutError(), TimeoutError(), TimeoutError()]
+        app.main(dry_run=True)
+        logs = self.logs.getvalue()
+        self.assertIn("Missing rainfall stations", logs)
+        for value in list(STATIONS) + AREAS:
+            self.assertNotIn(value, logs)

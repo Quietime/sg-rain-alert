@@ -1,3 +1,4 @@
+import argparse
 import json
 import urllib.error
 import urllib.request
@@ -11,18 +12,13 @@ from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timezone, timedelta
 
 import weather_data
+from locations import load_locations
 
 FORECAST_V2_URL = "https://api-open.data.gov.sg/v2/real-time/api/two-hr-forecast"
 RAINFALL_V2_URL = "https://api-open.data.gov.sg/v2/real-time/api/rainfall"
 FORECAST_URL = "https://api.data.gov.sg/v1/environment/2-hour-weather-forecast"
 RAINFALL_URL = "https://api.data.gov.sg/v1/environment/rainfall"
 
-# Public NEA areas and station IDs. Personal addresses do not belong here.
-FORECAST_AREAS = {"Bukit Timah": "Bukit Timah", "City": "City"}
-RAINFALL_STATIONS = {
-    "S905": {"name": "S905", "location": "Bukit Timah"},
-    "S108": {"name": "S108", "location": "City"},
-}
 RAIN_KEYWORDS = ["rain", "showers", "thundery", "thunder", "drizzle", "storm"]
 COOLDOWN_MINUTES = 30
 API_RETRIES = 3
@@ -59,40 +55,40 @@ def weather_responses(primary, fallback):
             print(f"::warning title=Weather endpoint unavailable::{type(exc).__name__}")
 
 
-def check_realtime_rainfall():
+def check_realtime_rainfall(stations):
     observed = {}
     for data in weather_responses(RAINFALL_URL, RAINFALL_V2_URL):
-        for station, stamp, value in weather_data.rainfall(data, RAINFALL_STATIONS, datetime.now(SGT)):
+        for station, stamp, value in weather_data.rainfall(data, stations, datetime.now(SGT)):
             if station not in observed or stamp > observed[station][0]:
                 observed[station] = (stamp, value)
-        if len(observed) == len(RAINFALL_STATIONS):
+        if len(observed) == len(stations):
             break
 
     if not observed:
         raise ValueError("No fresh readings for configured rainfall stations")
-    missing = RAINFALL_STATIONS.keys() - observed.keys()
+    missing = stations.keys() - observed.keys()
     if missing:
-        print(f"::warning title=Missing rainfall stations::{', '.join(sorted(missing))}")
+        print(f"::warning title=Missing rainfall stations::{len(missing)} unavailable")
     rows = []
     times = {}
-    for station, info in RAINFALL_STATIONS.items():
+    for station, label in stations.items():
         if station not in observed:
             continue
         stamp, value = observed[station]
         times[station] = stamp.astimezone(SGT).isoformat()
-        rows.append({"station_id": station, "station_name": info["name"],
-                     "location": info["location"], "rainfall_mm": value})
+        rows.append({"station_id": station, "station_name": station,
+                     "location": label, "rainfall_mm": value})
     timestamp = (next(iter(times.values())) if len(set(times.values())) == 1
                  else ", ".join(f"{key} {value}" for key, value in times.items()))
     return [row for row in rows if row["rainfall_mm"] > 0], rows, timestamp
 
 
-def check_forecast():
+def check_forecast(areas):
     periods = {}
     for data in weather_responses(FORECAST_URL, FORECAST_V2_URL):
-        for period, area, text in weather_data.forecasts(data, FORECAST_AREAS, datetime.now(SGT)):
+        for period, area, text in weather_data.forecasts(data, areas, datetime.now(SGT)):
             periods.setdefault(period, {}).setdefault(area, text)
-        if any(len(rows) == len(FORECAST_AREAS) for rows in periods.values()):
+        if any(len(rows) == len(areas) for rows in periods.values()):
             break
 
     if not periods:
@@ -100,11 +96,11 @@ def check_forecast():
     # Do not label forecasts from different windows as a single period.
     start, end = max(periods, key=lambda period: (len(periods[period]), period[0]))
     forecasts = periods[(start, end)]
-    missing = FORECAST_AREAS.keys() - forecasts.keys()
+    missing = set(areas) - forecasts.keys()
     if missing:
-        print(f"::warning title=Missing forecast areas::{', '.join(sorted(missing))}")
-    rows = [{"area": area, "location": location, "forecast": forecasts[area]}
-            for area, location in FORECAST_AREAS.items() if area in forecasts]
+        print(f"::warning title=Missing forecast areas::{len(missing)} unavailable")
+    rows = [{"area": area, "location": area, "forecast": forecasts[area]}
+            for area in areas if area in forecasts]
     alerts = [row for row in rows if any(kw in row["forecast"].lower() for kw in RAIN_KEYWORDS)]
     return alerts, rows, {"start": start.astimezone(SGT).isoformat(), "end": end.astimezone(SGT).isoformat()}
 
@@ -247,7 +243,11 @@ def send_email(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
         raise RuntimeError(f"Mail delivery failed ({type(exc).__name__})") from None
 
 
-def main():
+def main(*, dry_run=False):
+    locations = load_locations()
+    if locations is None:
+        print("::warning title=Not configured::Set RAIN_LOCATIONS before enabling alerts. No email sent.")
+        return
     now = datetime.now(SGT).strftime("%Y-%m-%d %H:%M:%S SGT")
     print(f"[{now}] Singapore Rain Alert v2.0")
     print("=" * 50)
@@ -255,10 +255,8 @@ def main():
     print("\n[1/2] Checking real-time rainfall (5-min stations)...")
     source_errors = []
     try:
-        rainfall_alerts, rainfall_all, rainfall_ts = check_realtime_rainfall()
-        for s in rainfall_all:
-            marker = f"\U0001f327️ {s['rainfall_mm']}mm" if s['rainfall_mm'] > 0 else "✅ 0mm"
-            print(f"  {s['location']} ({s['station_name']}): {marker}")
+        rainfall_alerts, rainfall_all, rainfall_ts = check_realtime_rainfall(locations.stations)
+        print(f"  {len(rainfall_all)} stations checked, {len(rainfall_alerts)} wet")
     except Exception as exc:
         rainfall_alerts = []
         rainfall_ts = "Unavailable"
@@ -267,11 +265,8 @@ def main():
 
     print(f"\n[2/2] Checking 2-hour weather forecast...")
     try:
-        forecast_alerts, forecast_all, valid_period = check_forecast()
-        print(f"  Valid: {valid_period['start']} ~ {valid_period['end']}")
-        for f in forecast_all:
-            marker = "\U0001f327️ RAIN" if f in forecast_alerts else "✅ OK"
-            print(f"  {f['location']} ({f['area']}): {f['forecast']}  [{marker}]")
+        forecast_alerts, forecast_all, valid_period = check_forecast(locations.areas)
+        print(f"  {len(forecast_all)} areas checked, {len(forecast_alerts)} with rain forecast")
     except Exception as exc:
         forecast_alerts = []
         valid_period = {"start": "Unavailable", "end": "Unavailable"}
@@ -287,6 +282,9 @@ def main():
         print("\n✅ No rain in available observations or forecasts. No email sent.")
         return
 
+    if dry_run:
+        print("Dry run completed. No email sent and cooldown unchanged.")
+        return
     state = load_state()
     if is_in_cooldown(state):
         remaining = COOLDOWN_MINUTES - (time.time() - state["last_email_ts"]) / 60
@@ -307,4 +305,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="query weather without email or cooldown changes")
+    main(dry_run=parser.parse_args().dry_run)
