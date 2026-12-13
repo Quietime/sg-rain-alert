@@ -30,7 +30,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: rain_state.json
-          key: rain-state-${{ github.run_id }}
+          key: rain-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rain-state-
 
       - name: Check weather and send alert if rain

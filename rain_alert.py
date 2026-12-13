@@ -10,6 +10,10 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timezone, timedelta
 
+import weather_data
+
+FORECAST_V2_URL = "https://api-open.data.gov.sg/v2/real-time/api/two-hr-forecast"
+RAINFALL_V2_URL = "https://api-open.data.gov.sg/v2/real-time/api/rainfall"
 FORECAST_URL = "https://api.data.gov.sg/v1/environment/2-hour-weather-forecast"
 RAINFALL_URL = "https://api.data.gov.sg/v1/environment/rainfall"
 
@@ -46,56 +50,78 @@ def fetch_json(url):
     raise RuntimeError(f"Weather API unavailable after {API_RETRIES} attempts: {url}") from last_error
 
 
+def weather_responses(primary, fallback):
+    # The caller stops consuming this iterator as soon as it has all required rows.
+    for url in (primary, fallback):
+        try:
+            yield fetch_json(url)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"::warning title=Weather endpoint unavailable::{type(exc).__name__}")
+
+
 def check_realtime_rainfall():
-    data = fetch_json(RAINFALL_URL)
-    readings = data["items"][0]["readings"]
-    timestamp = data["items"][0]["timestamp"]
+    observed = {}
+    for data in weather_responses(RAINFALL_URL, RAINFALL_V2_URL):
+        for station, stamp, value in weather_data.rainfall(data, RAINFALL_STATIONS, datetime.now(SGT)):
+            if station not in observed or stamp > observed[station][0]:
+                observed[station] = (stamp, value)
+        if len(observed) == len(RAINFALL_STATIONS):
+            break
 
-    alerts = []
-    all_checked = []
-    for sid, info in RAINFALL_STATIONS.items():
-        reading = next((r for r in readings if r["station_id"] == sid), None)
-        if reading is None:
-            raise ValueError(f"Missing rainfall reading for required station {sid}")
-        value = reading["value"]
-        entry = {"station_id": sid, "station_name": info["name"],
-                 "location": info["location"], "rainfall_mm": value}
-        all_checked.append(entry)
-        if value > 0:
-            alerts.append(entry)
-
-    return alerts, all_checked, timestamp
+    if not observed:
+        raise ValueError("No fresh readings for configured rainfall stations")
+    missing = RAINFALL_STATIONS.keys() - observed.keys()
+    if missing:
+        print(f"::warning title=Missing rainfall stations::{', '.join(sorted(missing))}")
+    rows = []
+    times = {}
+    for station, info in RAINFALL_STATIONS.items():
+        if station not in observed:
+            continue
+        stamp, value = observed[station]
+        times[station] = stamp.astimezone(SGT).isoformat()
+        rows.append({"station_id": station, "station_name": info["name"],
+                     "location": info["location"], "rainfall_mm": value})
+    timestamp = (next(iter(times.values())) if len(set(times.values())) == 1
+                 else ", ".join(f"{key} {value}" for key, value in times.items()))
+    return [row for row in rows if row["rainfall_mm"] > 0], rows, timestamp
 
 
 def check_forecast():
-    data = fetch_json(FORECAST_URL)
-    item = data["items"][0]
-    valid_period = item["valid_period"]
+    periods = {}
+    for data in weather_responses(FORECAST_URL, FORECAST_V2_URL):
+        for period, area, text in weather_data.forecasts(data, FORECAST_AREAS, datetime.now(SGT)):
+            periods.setdefault(period, {}).setdefault(area, text)
+        if any(len(rows) == len(FORECAST_AREAS) for rows in periods.values()):
+            break
 
-    alerts = []
-    all_checked = []
-    for f in item["forecasts"]:
-        area = f["area"]
-        weather = f["forecast"]
-        if area in FORECAST_AREAS:
-            entry = {"area": area, "location": FORECAST_AREAS[area], "forecast": weather}
-            all_checked.append(entry)
-            if any(kw in weather.lower() for kw in RAIN_KEYWORDS):
-                alerts.append(entry)
-
-    found_areas = {entry["area"] for entry in all_checked}
-    missing_areas = set(FORECAST_AREAS) - found_areas
-    if missing_areas:
-        raise ValueError(f"Missing required forecast areas: {', '.join(sorted(missing_areas))}")
-
-    return alerts, all_checked, valid_period
+    if not periods:
+        raise ValueError("No current forecast for configured areas")
+    # Do not label forecasts from different windows as a single period.
+    start, end = max(periods, key=lambda period: (len(periods[period]), period[0]))
+    forecasts = periods[(start, end)]
+    missing = FORECAST_AREAS.keys() - forecasts.keys()
+    if missing:
+        print(f"::warning title=Missing forecast areas::{', '.join(sorted(missing))}")
+    rows = [{"area": area, "location": location, "forecast": forecasts[area]}
+            for area, location in FORECAST_AREAS.items() if area in forecasts]
+    alerts = [row for row in rows if any(kw in row["forecast"].lower() for kw in RAIN_KEYWORDS)]
+    return alerts, rows, {"start": start.astimezone(SGT).isoformat(), "end": end.astimezone(SGT).isoformat()}
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    return {"last_email_ts": 0}
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return {"last_email_ts": 0}
+    except (ValueError, UnicodeError):
+        state = None
+    last = state.get("last_email_ts") if isinstance(state, dict) else None
+    if not weather_data.number(last) or not 0 <= last <= time.time():
+        print("::warning title=Invalid cooldown state::Ignoring unusable alert timestamp")
+        return {"last_email_ts": 0}
+    return {"last_email_ts": last}
 
 
 def save_state(state):
@@ -106,8 +132,7 @@ def save_state(state):
 
 def is_in_cooldown(state):
     last = state.get("last_email_ts", 0)
-    elapsed = time.time() - last
-    return elapsed < COOLDOWN_MINUTES * 60
+    return weather_data.number(last) and last > 0 and 0 <= time.time() - last < COOLDOWN_MINUTES * 60
 
 
 def build_html(rainfall_alerts, forecast_alerts, rainfall_ts, valid_period):
@@ -259,7 +284,7 @@ def main():
     has_rain = bool(rainfall_alerts or forecast_alerts)
 
     if not has_rain:
-        print("\n✅ No rain detected or forecast. No email sent.")
+        print("\n✅ No rain in available observations or forecasts. No email sent.")
         return
 
     state = load_state()
